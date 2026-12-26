@@ -22,6 +22,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from rich import box
 from rich._loop import loop_first
@@ -44,7 +45,7 @@ from rich.text import Text
 from freehand import (__version__, attachments, brand, cli, connections, export, hooks, inputs, meter, questions,
                       session, style, tui, usercommands)
 from freehand.runtime import auth, osutil, providers
-from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part, plan_signs
+from freehand.runtime.agent import PRICING, Agent, Cancelled, SessionBusy, base_model, image_part, plan_signs
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots, warm_async
 from freehand.terminal_theme import TerminalTheme
 
@@ -367,6 +368,22 @@ class Md(Markdown):
     def __init__(self, text: str, code_theme: Any = "ansi_dark") -> None:
         # show links as text and address: terminal hyperlinks (OSC 8) came out of the full screen as "8;id=…;https://…"
         super().__init__(clean(text), code_theme=code_theme, hyperlinks=False)
+        for token in self.parsed:
+            self._say_once(token.children or [])
+
+    inlines = Markdown.inlines | {"link"}
+
+    @staticmethod
+    def _say_once(tokens: list[Any]) -> None:
+        """A link whose words are its address ([app/main.py](app/main.py), <https://…>) is that address, once."""
+        for i, token in enumerate(tokens):
+            if token.type != "link_open":
+                continue
+            end = next(j for j in range(i, len(tokens)) if tokens[j].type == "link_close")
+            words = "".join(t.content for t in tokens[i + 1:end])
+            if words and unquote(str(token.attrs.get("href", ""))).removeprefix("mailto:") == words:
+                for t, kind in ((token, "same_open"), (tokens[end], "same_close")):
+                    t.type, t.tag = kind, "link"             # drawn as a style: rich's own link adds the address
 
 
 class Deferred:
@@ -2538,7 +2555,12 @@ class Interactive:
                 if models or others:
                     profiles = session.load_settings().get("connections") or {}
                     own = profiles.get(self.agent.cfg.get("connection_id"), {}).get("name", "")
-                    rows = [(m, "current" if m == current else "") for m in models] + [(m, "") for _, _, m in others]
+                    names = [*models, *(m for _, _, m in others)]
+                    prices = standard_prices(names)
+                    rows = [(m, price_hint(prices.get(m))) for m in names]
+                    if current in models:
+                        i = models.index(current)
+                        rows[i] = (current, (rows[i][1] + "  current").strip())
                     # One list a connection, as the browser's picker has them: ←/→ move between them and a
                     # search covers them all, so no model is a long way down a merged list.
                     cids = list(dict.fromkeys(cid for cid, _, _ in others))
@@ -2549,8 +2571,11 @@ class Interactive:
                              if self.agent.items else "Starts this session on {} · the default for new ones too")
                     found = ("A model of another connection continues this conversation there" if self.agent.items
                              else "A model of another connection starts this session there")
+                    subtitles = [here, *(there.format(name) for name in tabs[1:]), found]
+                    if prices:
+                        subtitles = [s + "\nStandard USD / 1M tokens · read/write = cache" for s in subtitles]
                     pick = self.select("Model", rows, initial=models.index(current) if current in models else 0,
-                                       subtitle=[here, *(there.format(name) for name in tabs[1:]), found],
+                                       subtitle=subtitles,
                                        typed=("Use “{}”", "a name the service did not list"), tabs=tabs,
                                        tab_of=[0] * len(models) + [1 + cids.index(cid) for cid, _, _ in others],
                                        across="All connections", keys="←→ connection" if others else "",
@@ -3361,6 +3386,41 @@ def efforts_text(offered: list[str]) -> str:
     return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} or {names[-1]}"
 
 
+def standard_prices(models: list[str]) -> dict[str, list[str]]:
+    """Reference prices, not a connection's negotiated rate. Read the synced catalog once per picker."""
+    try:
+        catalog = session.models_cache().get("models")
+    except OSError:
+        catalog = None
+    fields = ("input", "cached_input", "cache_write", "output")
+
+    def amount(value: Any) -> str:
+        if type(value) not in (float, int) or not 0 <= value < 1e300:
+            return "—"
+        return f"${value * 1e6:.6g}"
+
+    result = {}
+    for model in models:
+        base = base_model(model)
+        rate = PRICING.get(base)
+        if not rate and isinstance(catalog, dict):
+            for key in (model, base, base.lower()):
+                entry = catalog.get(key)
+                if isinstance(entry, dict) and isinstance(entry.get("pricing"), dict):
+                    rate = entry["pricing"]
+                    break
+        if rate:
+            result[model] = [amount(rate.get(key)) for key in fields]
+    return result
+
+
+def price_hint(prices: list[str] | None) -> str:
+    if not prices:
+        return ""
+    inp, read, write, out = prices
+    return f"in {inp}  read {read}  write {write}  out {out}"
+
+
 def models_reply(cfg: dict[str, Any]) -> dict[str, Any]:
     """A model list for the browser (the connection's saved list when it has one), with the reasoning efforts each
     listed model takes at this service."""
@@ -3586,6 +3646,13 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
                        "version": __version__, "resumed": message is not None})
     tidied: list[bool] = []
 
+    def startup_error(problem: str, code: str) -> tuple[int, str]:
+        console.print(Text(problem), soft_wrap=True)
+        if json_out is not None:
+            renderer.emit({"type": "result", "status": "error", "summary": problem, "session": str(session_dir),
+                           "error_code": code})
+        return 2, ""
+
     def stopped() -> None:
         # For a message, submit() runs this while it holds the session lock, so the save cannot land in a turn
         # another process started on this session after the lock was let go.
@@ -3604,23 +3671,24 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
             session.apply_run_overrides(agent.cfg, overrides or {})
             problem = session.credentials_problem(agent.cfg)
             if problem:
-                console.print(Text(problem))
-                if json_out is not None:
-                    renderer.emit({"type": "result", "status": "error", "summary": problem,
-                                   "session": str(session_dir)})
-                return 2, ""
+                return startup_error(problem, "credentials")
             # a slash command that is a message is sent as the text it stands for, as the terminal sends it
             trusted = agent.cfg.get("project_instructions", True) is not False
             message = usercommands.expand(workdir, message, project=trusted, taken=COMMANDS) or message
             # leaves the session idle, for the next message
             status, summary = agent.submit(message, on_cancel=stopped, interactive=False)
             rc = 1 if status in ("error", "stopped_usage_limit") else 0
+    except SessionBusy as exc:
+        return startup_error(str(exc), "session_busy")
     except KeyboardInterrupt:
         if not tidied:
             stopped()
-        return 130, ""
-    renderer.settle()
-    renderer.close_line()
+        if json_out is None:
+            return 130, ""
+        rc, status, summary = 130, "interrupted", agent.meta["finish_summary"]
+    else:
+        renderer.settle()
+        renderer.close_line()
     meta = agent.meta
     if json_out is not None:
         renderer.emit({"type": "result", "status": status, "summary": summary,

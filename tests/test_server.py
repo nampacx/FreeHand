@@ -1152,6 +1152,38 @@ def test_cli_cannot_delete_a_web_session_with_a_pending_checkpoint(project, monk
     assert not c.dir.exists() and not trace.exists()
 
 
+def test_web_delete_waits_for_its_own_checkpoint_lock_to_be_released(project, monkeypatch):
+    from contextlib import contextmanager
+
+    srv = FakeResponses([[say("Hello.")]])
+    session.save_setting("api_base", srv.url)
+    session.set_trust(project.hub.cwd, True)
+    c = project.hub.create(project.hub.cwd)
+    checkpointing = session.checkpointing
+    finishing, release = threading.Event(), threading.Event()
+
+    @contextmanager
+    def slow_unlock(folder):
+        with checkpointing(folder):
+            yield
+            finishing.set()
+            release.wait(10)
+
+    monkeypatch.setattr(session, "checkpointing", slow_unlock)
+    try:
+        c.send("hello")
+        assert finishing.wait(5)
+        c.worker.join(5)
+        assert not c.busy
+        # Deletion waits on this event before taking the exclusive checkpoint lock.
+        assert not c._last_snap.is_set()
+    finally:
+        release.set()
+        srv.close()
+    assert project.request(f"/api/sessions/{c.dir.name}/delete", {}) == (200, {"ok": True})
+    assert not c.dir.exists() and c.closed
+
+
 def test_web_keeps_the_session_open_while_another_instance_finishes_a_checkpoint(project):
     session.set_trust(project.hub.cwd, True)
     c = project.hub.create(project.hub.cwd)
@@ -1379,6 +1411,23 @@ def test_the_persons_own_command_is_stopped_by_an_interrupt(tmp_path):
     assert time.time() - t0 < 8 and done["output"].endswith("[stopped]") and "never" not in done["output"]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows stops the whole job without SIGTERM")
+def test_interrupt_stops_a_child_holding_the_pipe_after_the_shell_exits(tmp_path):
+    hub = server.Hub(tmp_path)
+    c = hub.controller(session.create(tmp_path, interactive=True).name)
+    # The shell exits on TERM but its child keeps stdout open until the whole group is stopped.
+    command = "(trap '' TERM; echo ready > child-ready; sleep 7; echo never) & wait"
+    done = {}
+    worker = threading.Thread(target=lambda: done.update(c.shell(command, share=False)))
+    worker.start()
+    wait_until(lambda: (tmp_path / "child-ready").exists(), what="child ignoring TERM")
+    before = time.monotonic()
+    c.interrupt()
+    worker.join(4)
+    assert not worker.is_alive() and time.monotonic() - before < 5
+    assert done["output"].endswith("[stopped]") and "never" not in done["output"]
+
+
 def test_two_folders_of_one_name_are_told_apart_by_the_folder_above(tmp_path, client):
     a, b = tmp_path / "work" / "proj", tmp_path / "play" / "proj"
     a.mkdir(parents=True), b.mkdir(parents=True)
@@ -1560,6 +1609,54 @@ def test_queue_waits_for_the_turn_but_steer_reaches_its_next_step(project, monke
     finally:
         release.set()
         srv.close()
+
+
+def test_queued_turns_use_the_model_and_effort_chosen_mid_turn(project, monkeypatch):
+    srv = FakeResponses([[say("First.")], [say("Second.")], [say("Third.")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        session.save_setting("model", "gpt-6-astra")
+        session.save_setting("reasoning_effort", "medium")
+        session.set_trust(project.hub.cwd, True)
+        c = project.hub.create(project.hub.cwd)
+        original = c.agent.call_model
+
+        def call_model():
+            if not srv.requests:
+                c.configure("model", "gpt-6.3-astra")
+                c.configure("reasoning_effort", "high")
+                c.send("second", mode="queue")
+                c.send("third", mode="queue")
+            return original()
+
+        monkeypatch.setattr(c.agent, "call_model", call_model)
+        c.send("first")
+        c.worker.join(10)
+        assert [(r["model"], r["reasoning"]["effort"]) for r in srv.requests] == [
+            ("gpt-6-astra", "medium"), ("gpt-6.3-astra", "high"), ("gpt-6.3-astra", "high")]
+        assert [e["type"] for e in c.buffer if e["type"] in ("user", "idle")] == ["user", "user", "user", "idle"]
+        state = [e["state"] for e in c.buffer if e["type"] == "queue_changed"][-1]
+        assert state["busy"] and not state["pending"] and state["reasoning_effort"] == "high"
+    finally:
+        srv.close()
+
+
+def test_failed_model_switch_returns_followups_instead_of_sending_to_the_old_model(project, monkeypatch):
+    session.set_trust(project.hub.cwd, True)
+    c = project.hub.create(project.hub.cwd)
+    c.agent.cfg["gateway"] = {"api_base": "http://localhost"}
+
+    def reject_switch(*args, **kwargs):
+        raise ValueError("cannot switch providers")
+
+    monkeypatch.setattr(c.agent, "switch_api", reject_switch)
+    monkeypatch.setattr(c, "turn", lambda text, images: True)
+    c.busy = True
+    c.configure("model", "claude-opus-5-5")
+    c.send("follow-up", mode="queue")
+    c.work("start", [])
+    assert [e["texts"] for e in c.buffer if e["type"] == "returned"] == [["follow-up"]]
+    assert [e["problem"] for e in c.buffer if e["type"] == "idle"] == ["cannot switch providers"]
 
 
 def test_overview_advertises_supported_message_modes(client):
